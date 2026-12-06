@@ -1,4 +1,4 @@
 .DS_Store
 *.log
-kiip-audio-guard
+usb-audio-guard
 .build/

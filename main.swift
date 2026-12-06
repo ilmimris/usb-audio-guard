@@ -34,11 +34,16 @@ private let silentIOProc: AudioDeviceIOProc = { (
 ) -> OSStatus in
     let bufferList = UnsafeMutableAudioBufferListPointer(outOutputData)
     for i in 0..<bufferList.count {
-        if let mData = bufferList[i].mData, bufferList[i].mDataByteSize > 0 {
+        if let mData = bufData(bufferList[i]), bufferList[i].mDataByteSize > 0 {
             memset(mData, 0, Int(bufferList[i].mDataByteSize))
         }
     }
     return noErr
+}
+
+@inline(__always)
+private func bufData(_ buf: AudioBuffer) -> UnsafeMutableRawPointer? {
+    return buf.mData
 }
 
 // MARK: - CoreAudio Helpers
@@ -47,10 +52,21 @@ private struct AudioDeviceInfo {
     let id: AudioDeviceID
     let name: String
     let uid: String
+    let transportType: UInt32
     let outputStreamCount: Int
     let isRunningSomewhere: Bool
     let muteState: UInt32?
     let isMuteSettable: Bool
+
+    var isUSB: Bool {
+        return transportType == kAudioDeviceTransportTypeUSB
+            || uid.localizedCaseInsensitiveContains("AppleUSBAudioEngine")
+    }
+
+    var isBuiltIn: Bool {
+        return transportType == kAudioDeviceTransportTypeBuiltIn
+            || uid == "BuiltInSpeakerDevice"
+    }
 }
 
 private enum CoreAudioHelper {
@@ -165,6 +181,7 @@ private enum CoreAudioHelper {
         guard deviceID != kAudioObjectUnknown else { return nil }
         let name = getStringProperty(deviceID, selector: kAudioDevicePropertyDeviceNameCFString) ?? "Unknown"
         let uid = getStringProperty(deviceID, selector: kAudioDevicePropertyDeviceUID) ?? ""
+        let transportType = getUInt32Property(deviceID, selector: kAudioDevicePropertyTransportType) ?? 0
         let outStreams = getOutputStreamCount(deviceID)
         let running = (getUInt32Property(deviceID, selector: kAudioDevicePropertyDeviceIsRunningSomewhere) ?? 0) != 0
         let muteState = getUInt32Property(
@@ -181,6 +198,7 @@ private enum CoreAudioHelper {
             id: deviceID,
             name: name,
             uid: uid,
+            transportType: transportType,
             outputStreamCount: outStreams,
             isRunningSomewhere: running,
             muteState: muteState,
@@ -212,30 +230,47 @@ private enum CoreAudioHelper {
         return setUInt32Property(systemObject, selector: kAudioHardwarePropertyDefaultSystemOutputDevice, value: deviceID)
     }
 
-    static func isKiipDevice(_ info: AudioDeviceInfo) -> Bool {
-        return info.name.localizedCaseInsensitiveContains("kiip")
-            || info.uid.localizedCaseInsensitiveContains("kiip")
+    static func isTargetDevice(_ info: AudioDeviceInfo, filter: String?) -> Bool {
+        if let filter = filter, !filter.isEmpty {
+            return info.name.localizedCaseInsensitiveContains(filter)
+                || info.uid.localizedCaseInsensitiveContains(filter)
+        }
+        return info.isUSB
     }
 
-    static func findKiipOutputDevice() -> AudioDeviceInfo? {
-        return getAllOutputDevices().first { isKiipDevice($0) }
+    static func findMatchingOutputDevices(filter: String?) -> [AudioDeviceInfo] {
+        return getAllOutputDevices().filter { isTargetDevice($0, filter: filter) }
     }
 
-    static func findFallbackOutputDevice() -> AudioDeviceInfo? {
-        let outputs = getAllOutputDevices().filter { !isKiipDevice($0) }
-        if let builtIn = outputs.first(where: { $0.uid == "BuiltInSpeakerDevice" || $0.name.localizedCaseInsensitiveContains("mac mini speakers") }) {
+    static func findTargetOutputDevice(filter: String?) -> AudioDeviceInfo? {
+        let matches = findMatchingOutputDevices(filter: filter)
+        let defaultOut = getDefaultOutputDevice()
+        if let activeDefault = matches.first(where: { $0.id == defaultOut }) {
+            return activeDefault
+        }
+        return matches.first
+    }
+
+    static func findFallbackOutputDevice(excluding targetID: AudioDeviceID, filter: String?) -> AudioDeviceInfo? {
+        let outputs = getAllOutputDevices()
+        let nonMatching = outputs.filter { $0.id != targetID && !isTargetDevice($0, filter: filter) }
+        let candidates = nonMatching.isEmpty ? outputs.filter { $0.id != targetID } : nonMatching
+
+        if let builtIn = candidates.first(where: { $0.isBuiltIn }) {
             return builtIn
         }
-        return outputs.first
+        return candidates.first
     }
 }
 
 // MARK: - Guard Controller
 
-final class KiipAudioGuard {
-    private let stateQueue = DispatchQueue(label: "com.ilmimris.kiip-audio-guard.state")
-    private let logReadQueue = DispatchQueue(label: "com.ilmimris.kiip-audio-guard.logread")
-    private let signalQueue = DispatchQueue(label: "com.ilmimris.kiip-audio-guard.signal")
+final class USBAudioGuard {
+    private let deviceFilter: String?
+
+    private let stateQueue = DispatchQueue(label: "com.ilmimris.usb-audio-guard.state")
+    private let logReadQueue = DispatchQueue(label: "com.ilmimris.usb-audio-guard.logread")
+    private let signalQueue = DispatchQueue(label: "com.ilmimris.usb-audio-guard.signal")
     private let logProcLock = NSLock()
 
     private var activeKeepAliveDevice: AudioDeviceID = kAudioObjectUnknown
@@ -258,8 +293,13 @@ final class KiipAudioGuard {
     private var defaultOutputListenerBlock: AudioObjectPropertyListenerBlock?
     private var devicesListenerBlock: AudioObjectPropertyListenerBlock?
 
+    init(deviceFilter: String?) {
+        self.deviceFilter = deviceFilter
+    }
+
     func runDaemon() {
-        logMsg("kiip-audio-guard starting (Layer 1 keep-alive + Layer 2 usbaudiod monitor)")
+        let filterDesc = deviceFilter.map { "filter=\"\($0)\"" } ?? "filter=all-USB-outputs"
+        logMsg("usb-audio-guard starting (Layer 1 keep-alive + Layer 2 usbaudiod monitor, \(filterDesc))")
         installSignalHandlers()
         installCoreAudioListeners()
         installPowerObservers()
@@ -276,22 +316,31 @@ final class KiipAudioGuard {
 
     // MARK: - CLI Commands
 
-    static func printStatus() {
+    static func printStatus(deviceFilter: String?) {
         let defaultOut = CoreAudioHelper.getDefaultOutputDevice()
         let defaultSys = CoreAudioHelper.getDefaultSystemOutputDevice()
         let outputs = CoreAudioHelper.getAllOutputDevices()
-        let kiip = CoreAudioHelper.findKiipOutputDevice()
-        let fallback = CoreAudioHelper.findFallbackOutputDevice()
+        let matches = CoreAudioHelper.findMatchingOutputDevices(filter: deviceFilter)
+        let activeTarget = CoreAudioHelper.findTargetOutputDevice(filter: deviceFilter)
+        let fallback = CoreAudioHelper.findFallbackOutputDevice(
+            excluding: activeTarget?.id ?? kAudioObjectUnknown,
+            filter: deviceFilter
+        )
 
         let defOutInfo = outputs.first(where: { $0.id == defaultOut })
         let defSysInfo = outputs.first(where: { $0.id == defaultSys })
 
+        print("Target Filter:         \(deviceFilter ?? "Any USB audio output")")
         print("Default Output:        \(defOutInfo?.name ?? "None") (ID=\(defaultOut), UID=\(defOutInfo?.uid ?? "-"))")
         print("Default System Output: \(defSysInfo?.name ?? "None") (ID=\(defaultSys), UID=\(defSysInfo?.uid ?? "-"))")
-        if let k = kiip {
-            print("KiiP Output Device:    \(k.name) (ID=\(k.id), running=\(k.isRunningSomewhere), UID=\(k.uid))")
+        if matches.isEmpty {
+            print("Target USB Devices:    None connected")
         } else {
-            print("KiiP Output Device:    Not connected")
+            for (idx, dev) in matches.enumerated() {
+                let prefix = idx == 0 ? "Target USB Devices:    " : "                       "
+                let isDef = dev.id == defaultOut ? " [default]" : ""
+                print("\(prefix)\(dev.name)\(isDef) (ID=\(dev.id), running=\(dev.isRunningSomewhere), UID=\(dev.uid))")
+            }
         }
         if let fb = fallback {
             let muteDesc = fb.muteState.map { "\($0)" } ?? "N/A"
@@ -458,14 +507,15 @@ final class KiipAudioGuard {
         }
 
         let defaultOut = CoreAudioHelper.getDefaultOutputDevice()
-        guard let kiip = CoreAudioHelper.findKiipOutputDevice(), kiip.id == defaultOut else {
+        guard let target = CoreAudioHelper.findTargetOutputDevice(filter: deviceFilter),
+              target.id == defaultOut else {
             if activeKeepAliveDevice != kAudioObjectUnknown {
-                stopKeepAliveLocked(reason: "kiip-not-default (\(reason))")
+                stopKeepAliveLocked(reason: "target-not-default (\(reason))")
             }
             return
         }
 
-        if activeKeepAliveDevice == kiip.id, activeIOProcID != nil {
+        if activeKeepAliveDevice == target.id, activeIOProcID != nil {
             return
         }
 
@@ -473,7 +523,7 @@ final class KiipAudioGuard {
             stopKeepAliveLocked(reason: "device-id-changed")
         }
 
-        startKeepAliveLocked(device: kiip, reason: reason)
+        startKeepAliveLocked(device: target, reason: reason)
     }
 
     private func startKeepAliveLocked(device: AudioDeviceInfo, reason: String) {
@@ -599,10 +649,11 @@ final class KiipAudioGuard {
     private func handleOverrunDetectedLocked(logLine: String) {
         guard !isShuttingDown, !isSleeping, !isRecovering else { return }
         let defaultOut = CoreAudioHelper.getDefaultOutputDevice()
-        guard let kiip = CoreAudioHelper.findKiipOutputDevice(), kiip.id == defaultOut else {
+        guard let target = CoreAudioHelper.findTargetOutputDevice(filter: deviceFilter),
+              target.id == defaultOut else {
             return
         }
-        logMsg("Layer 2 detected USB overrun while KiiP is default output: \(logLine)")
+        logMsg("Layer 2 detected USB overrun while \(target.name) is default output: \(logLine)")
         _ = performRecoveryLocked(reason: "usbaudiod-0xe00002e8", bypassRateLimit: false)
     }
 
@@ -620,11 +671,11 @@ final class KiipAudioGuard {
             }
         }
 
-        guard let kiip = CoreAudioHelper.findKiipOutputDevice() else {
-            logMsg("Recovery aborted: KiiP output device not connected (reason=\(reason))")
+        guard let target = CoreAudioHelper.findTargetOutputDevice(filter: deviceFilter) else {
+            logMsg("Recovery aborted: target USB output device not connected (reason=\(reason))")
             return false
         }
-        guard let fallback = CoreAudioHelper.findFallbackOutputDevice() else {
+        guard let fallback = CoreAudioHelper.findFallbackOutputDevice(excluding: target.id, filter: deviceFilter) else {
             logMsg("Recovery aborted: no fallback output device available (reason=\(reason))")
             return false
         }
@@ -635,7 +686,7 @@ final class KiipAudioGuard {
         stopKeepAliveLocked(reason: "recovery-\(reason)")
 
         let origSystemOut = CoreAudioHelper.getDefaultSystemOutputDevice()
-        let shouldToggleSystemOut = (origSystemOut == kiip.id)
+        let shouldToggleSystemOut = (origSystemOut == target.id)
 
         let wasMuted = fallback.muteState ?? 0
         var didMuteFallback = false
@@ -676,16 +727,16 @@ final class KiipAudioGuard {
         // Wait 750ms so usbaudiod completes performStopIO and resets USB pipes cleanly.
         Thread.sleep(forTimeInterval: 0.75)
 
-        guard let kiipAfter = CoreAudioHelper.findKiipOutputDevice() else {
-            logMsg("Warning: KiiP disappeared during recovery wait; leaving fallback active")
+        guard let targetAfter = CoreAudioHelper.findTargetOutputDevice(filter: deviceFilter) else {
+            logMsg("Warning: \(target.name) disappeared during recovery wait; leaving fallback active")
             return false
         }
 
-        let sw2 = CoreAudioHelper.setDefaultOutputDevice(kiipAfter.id)
+        let sw2 = CoreAudioHelper.setDefaultOutputDevice(targetAfter.id)
         if shouldToggleSystemOut {
-            CoreAudioHelper.setDefaultSystemOutputDevice(kiipAfter.id)
+            CoreAudioHelper.setDefaultSystemOutputDevice(targetAfter.id)
         }
-        logMsg("Switched Default Output back to \(kiipAfter.name) (ID=\(kiipAfter.id), status=\(sw2))")
+        logMsg("Switched Default Output back to \(targetAfter.name) (ID=\(targetAfter.id), status=\(sw2))")
 
         lastRecoveryTime = Date()
         recoveryTimestamps.append(lastRecoveryTime)
@@ -695,8 +746,8 @@ final class KiipAudioGuard {
             Thread.sleep(forTimeInterval: 0.15)
             if !isShuttingDown && !isSleeping {
                 let curDefault = CoreAudioHelper.getDefaultOutputDevice()
-                if curDefault == kiipAfter.id {
-                    startKeepAliveLocked(device: kiipAfter, reason: "post-recovery")
+                if curDefault == targetAfter.id {
+                    startKeepAliveLocked(device: targetAfter, reason: "post-recovery")
                 }
             }
         }
@@ -704,16 +755,78 @@ final class KiipAudioGuard {
     }
 }
 
-// MARK: - Entrypoint
+// MARK: - CLI Parsing & Entrypoint
 
-let args = CommandLine.arguments.dropFirst()
-if args.contains("--status") {
-    KiipAudioGuard.printStatus()
+private struct CLIOptions {
+    var showHelp = false
+    var showStatus = false
+    var resetNow = false
+    var deviceFilter: String? = ProcessInfo.processInfo.environment["USB_AUDIO_GUARD_DEVICE"]
+}
+
+private func parseArgs() -> CLIOptions {
+    var opts = CLIOptions()
+    let args = Array(CommandLine.arguments.dropFirst())
+    var i = 0
+    while i < args.count {
+        let arg = args[i]
+        switch arg {
+        case "--help", "-h":
+            opts.showHelp = true
+        case "--status":
+            opts.showStatus = true
+        case "--reset-now":
+            opts.resetNow = true
+        case "--device":
+            if i + 1 < args.count {
+                opts.deviceFilter = args[i + 1]
+                i += 1
+            } else {
+                fputs("Error: --device requires a name or UID substring argument\n", stderr)
+                exit(2)
+            }
+        default:
+            if arg.hasPrefix("--device=") {
+                opts.deviceFilter = String(arg.dropFirst("--device=".count))
+            } else {
+                fputs("Unknown argument: \(arg)\nUse --help for usage.\n", stderr)
+                exit(2)
+            }
+        }
+        i += 1
+    }
+    return opts
+}
+
+private func printHelp() {
+    print("""
+    usb-audio-guard — macOS workaround for silent USB audio stalls (usbaudiod 0xe00002e8)
+
+    USAGE:
+      usb-audio-guard [OPTIONS]
+
+    OPTIONS:
+      --device <name>   Match only USB/output devices whose name or UID contains <name>
+                        (default: protects any connected USB audio output device;
+                         can also be set via USB_AUDIO_GUARD_DEVICE)
+      --status          Print current CoreAudio default output, target USB devices,
+                        and fallback speaker mute state, then exit
+      --reset-now       Perform a one-shot muted fallback output toggle and exit
+      -h, --help        Show this help message
+    """)
+}
+
+private let opts = parseArgs()
+if opts.showHelp {
+    printHelp()
     exit(0)
-} else if args.contains("--reset-now") {
-    let guardApp = KiipAudioGuard()
+} else if opts.showStatus {
+    USBAudioGuard.printStatus(deviceFilter: opts.deviceFilter)
+    exit(0)
+} else if opts.resetNow {
+    let guardApp = USBAudioGuard(deviceFilter: opts.deviceFilter)
     exit(guardApp.resetNow())
 } else {
-    let guardApp = KiipAudioGuard()
+    let guardApp = USBAudioGuard(deviceFilter: opts.deviceFilter)
     guardApp.runDaemon()
 }
