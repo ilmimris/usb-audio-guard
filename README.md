@@ -45,6 +45,22 @@ This compiles `main.swift` to `~/.local/bin/usb-audio-guard` and registers/start
 
 > **Note:** If your USB audio device exposes both audio output and microphone input streams, macOS will show a one-time permission prompt (`"usb-audio-guard" would like to access the microphone`) when CoreAudio attaches the keep-alive `IOProc`. Click **Allow** (or **Don't Allow**—it only outputs silence).
 
+## Setup with an AI Agent
+
+Copy and paste this prompt into your coding agent (Antigravity, Claude Code, Codex, Cursor, etc.):
+
+```text
+Set up and install usb-audio-guard as a macOS LaunchAgent on this Mac:
+
+1. Clone https://github.com/ilmimris/usb-audio-guard.git (for example into ~/Proj/usb-audio-guard or ~/.local/src/usb-audio-guard) and inspect connected audio devices with `system_profiler SPAudioDataType` to see which USB audio output device(s) are present.
+2. Run `./install.sh` inside the cloned repo (or `./install.sh --device "<name>"` if I only want to target a specific USB audio device).
+3. Watch `~/Library/Logs/usb-audio-guard.log` after starting the LaunchAgent. If macOS pops up a one-time microphone permission dialog (`"usb-audio-guard" would like to access the microphone` — triggered when a USB device has both input and output streams), pause and ask me to click Allow or Don't Allow, and do NOT recompile the binary afterward (recompiling changes its ad-hoc cdhash and re-triggers the prompt).
+4. Once running, verify all three checks and report the output:
+   - `launchctl print "gui/$(id -u)/com.ilmimris.usb-audio-guard"` shows `state = running`
+   - `~/.local/bin/usb-audio-guard --status` shows my USB audio device detected and `running=true` (when selected as Default Output) and fallback speaker `mute=0`
+   - `cat ~/Library/Logs/usb-audio-guard.log` confirms both Layer 2 `log stream` monitor started and Layer 1 keep-alive attached.
+```
+
 ## Usage & Diagnostics
 
 - Check current status:
